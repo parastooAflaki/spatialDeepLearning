@@ -1,0 +1,4 @@
+data/lego.png filter=lfs diff=lfs merge=lfs -text
+nerf_materials/materials.zip filter=lfs diff=lfs merge=lfs -text
+assignment3/data/lego.png filter=lfs diff=lfs merge=lfs -text
+assignment3/nerf_materials/materials.zip filter=lfs diff=lfs merge=lfs -text
