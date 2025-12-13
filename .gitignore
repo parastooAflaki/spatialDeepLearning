@@ -1,3 +1,9 @@
 assignment3/.git-backup/
 assignment3/__pycache__/
 assignment3/outputs/
+assignment3/nerf_materials/materials.zip
+assignment3/**/.git-backup/
+assignment2/.git-backup/
+assignment2/**/.git-backup/
+assignment2/__pycache__/
+assignment2/example_output/.DS_Store
