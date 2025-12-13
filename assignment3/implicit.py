@@ -300,8 +300,77 @@ class NeuralRadianceField(torch.nn.Module):
         embedding_dim_xyz = self.harmonic_embedding_xyz.output_dim
         embedding_dim_dir = self.harmonic_embedding_dir.output_dim
 
-        pass
+        n_hidden = 256
+        
+        # First 4 layers
+        self.layers1 = torch.nn.Sequential(
+            torch.nn.Linear(embedding_dim_xyz, n_hidden),
+            torch.nn.ReLU(),
+            torch.nn.Linear(n_hidden, n_hidden),
+            torch.nn.ReLU(),
+            torch.nn.Linear(n_hidden, n_hidden),
+            torch.nn.ReLU(),
+            torch.nn.Linear(n_hidden, n_hidden),
+            torch.nn.ReLU(),
+        )
+        
+        # Next 4 layers (with skip connection input)
+        self.layers2 = torch.nn.Sequential(
+            torch.nn.Linear(n_hidden + embedding_dim_xyz, n_hidden),  # Skip connection
+            torch.nn.ReLU(),
+            torch.nn.Linear(n_hidden, n_hidden),
+            torch.nn.ReLU(),
+            torch.nn.Linear(n_hidden, n_hidden),
+            torch.nn.ReLU(),
+            torch.nn.Linear(n_hidden, n_hidden),
+            torch.nn.ReLU(),
+        )
+        
+        # Density head with ReLU
+        self.density_head = torch.nn.Sequential(
+            torch.nn.Linear(n_hidden, 1),
+            torch.nn.Softplus()
+        )
+        
 
+        # Color head with Sigmoid
+        self.color_head = torch.nn.Sequential(
+            torch.nn.Linear(n_hidden, 3),
+            torch.nn.Sigmoid()
+        )
+
+        # ONLY initialize density bias - leave other weights as default
+        self.density_head[0].bias.data.fill_(1.0) 
+        
+    def forward(self, ray_bundle):
+        sample_points = ray_bundle.sample_points
+        sample_points_flat = sample_points.view(-1, 3)
+        
+        embedded = self.harmonic_embedding_xyz(sample_points_flat)
+        # First half of MLP
+        h = self.layers1(embedded)
+        
+        # Skip connection: concatenate with original embedding
+        h = torch.cat([h, embedded], dim=-1)
+        
+        # Second half of MLP
+        h = self.layers2(h)
+        
+        # Output heads
+        density = self.density_head(h)
+        color = self.color_head(h)
+        
+        return {
+            'density': density,
+            'feature': color,
+        }
+        
+    def _init_weights(self):
+        for m in self.modules():
+            if isinstance(m, torch.nn.Linear):
+                torch.nn.init.xavier_uniform_(m.weight)
+                if m.bias is not None:
+                    torch.nn.init.zeros_(m.bias)
 
 class NeuralSurface(torch.nn.Module):
     def __init__(
@@ -309,56 +378,101 @@ class NeuralSurface(torch.nn.Module):
         cfg,
     ):
         super().__init__()
-        # TODO (Q6): Implement Neural Surface MLP to output per-point SDF
-        # TODO (Q7): Implement Neural Surface MLP to output per-point color
+        
+        # Positional encoding
+        self.harmonic_embedding = HarmonicEmbedding(
+            in_channels=3,
+            n_harmonic_functions=cfg.n_harmonic_functions if hasattr(cfg, 'n_harmonic_functions') else 6
+        )
+        
+        embedding_dim = self.harmonic_embedding.output_dim
+        n_hidden = 256
+        
+        # Shared backbone - first 4 layers
+        self.layers1 = torch.nn.Sequential(
+            torch.nn.Linear(embedding_dim, n_hidden),
+            torch.nn.ReLU(),
+            torch.nn.Linear(n_hidden, n_hidden),
+            torch.nn.ReLU(),
+            torch.nn.Linear(n_hidden, n_hidden),
+            torch.nn.ReLU(),
+            torch.nn.Linear(n_hidden, n_hidden),
+            torch.nn.ReLU(),
+        )
+        
+        # Shared backbone - next 4 layers (with skip connection)
+        self.layers2 = torch.nn.Sequential(
+            torch.nn.Linear(n_hidden + embedding_dim, n_hidden),  # Skip connection
+            torch.nn.ReLU(),
+            torch.nn.Linear(n_hidden, n_hidden),
+            torch.nn.ReLU(),
+            torch.nn.Linear(n_hidden, n_hidden),
+            torch.nn.ReLU(),
+            torch.nn.Linear(n_hidden, n_hidden),
+            torch.nn.ReLU(),
+        )
+        
+        # Distance head - NO activation (SDF can be negative)
+        self.distance_head = torch.nn.Linear(n_hidden, 1)
+        
+        # Color head - Sigmoid for [0, 1] RGB
+        self.color_head = torch.nn.Sequential(
+            torch.nn.Linear(n_hidden, n_hidden // 2),
+            torch.nn.ReLU(),
+            torch.nn.Linear(n_hidden // 2, 3),
+            torch.nn.Sigmoid(),
+        )
 
-    def get_distance(
-        self,
-        points
-    ):
+    def _get_features(self, points):
+        """Shared backbone computation"""
+        points = points.view(-1, 3)
+        embedded = self.harmonic_embedding(points)
+        
+        h = self.layers1(embedded)
+        h = torch.cat([h, embedded], dim=-1)  # Skip connection
+        h = self.layers2(h)
+        
+        return h
+
+    def get_distance(self, points):
         '''
-        TODO: Q6
         Output:
-            distance: N X 1 Tensor, where N is number of input points
+            distance: N x 1 Tensor
         '''
         points = points.view(-1, 3)
-        pass
+        h = self._get_features(points)
+        distance = self.distance_head(h)
+        return distance
     
-    def get_color(
-        self,
-        points
-    ):
+    def get_color(self, points):
         '''
-        TODO: Q7
         Output:
-            distance: N X 3 Tensor, where N is number of input points
+            color: N x 3 Tensor
         '''
         points = points.view(-1, 3)
-        pass
+        h = self._get_features(points)
+        color = self.color_head(h)
+        return color
     
-    def get_distance_color(
-        self,
-        points
-    ):
+    def get_distance_color(self, points):
         '''
-        TODO: Q7
         Output:
-            distance, points: N X 1, N X 3 Tensors, where N is number of input points
-        You may just implement this by independent calls to get_distance, get_color
-            but, depending on your MLP implementation, it maybe more efficient to share some computation
+            distance: N x 1, color: N x 3 Tensors
+        Efficient: shares backbone computation
         '''
+        points = points.view(-1, 3)
+        h = self._get_features(points)
+        distance = self.distance_head(h)
+        color = self.color_head(h)
+        return distance, color
         
     def forward(self, points):
         return self.get_distance(points)
 
-    def get_distance_and_gradient(
-        self,
-        points
-    ):
+    def get_distance_and_gradient(self, points):
         has_grad = torch.is_grad_enabled()
         points = points.view(-1, 3)
 
-        # Calculate gradient with respect to points
         with torch.enable_grad():
             points = points.requires_grad_(True)
             distance = self.get_distance(points)

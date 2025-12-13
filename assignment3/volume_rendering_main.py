@@ -322,9 +322,13 @@ def train_nerf(
         collate_fn=trivial_collate,
     )
 
+    # ADD: Track losses
+    losses = []
+
     # Run the main training loop.
     for epoch in range(start_epoch, cfg.training.num_epochs):
         t_range = tqdm.tqdm(enumerate(train_dataloader))
+        epoch_losses = []  # Track losses within epoch
 
         for iteration, batch in t_range:
             image, camera, camera_idx = batch[0].values()
@@ -335,6 +339,7 @@ def train_nerf(
             xy_grid = get_random_pixels_from_image(
                 cfg.training.batch_size, cfg.data.image_size, camera
             )
+            xy_grid = xy_grid.cuda()
             ray_bundle = get_rays_from_pixels(
                 xy_grid, cfg.data.image_size, camera
             )
@@ -343,16 +348,27 @@ def train_nerf(
             # Run model forward
             out = model(ray_bundle)
 
-            # TODO (Q3.1): Calculate loss
-            loss = None
+            # After out = model(ray_bundle)
+            if iteration == 0:
+                print(f"Depth range: [{out['depth'].min():.4f}, {out['depth'].max():.4f}]")
+                print(f"Color range: [{out['feature'].min():.4f}, {out['feature'].max():.4f}]")
+                print(f"RGB GT range: [{rgb_gt.min():.4f}, {rgb_gt.max():.4f}]")
+                
+            # Calculate loss
+            loss = torch.nn.functional.mse_loss(out['feature'], rgb_gt)
 
             # Take the training step.
             optimizer.zero_grad()
             loss.backward()
+           # torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)  # ADD
             optimizer.step()
 
+            epoch_losses.append(loss.item())
             t_range.set_description(f'Epoch: {epoch:04d}, Loss: {loss:.06f}')
             t_range.refresh()
+
+        # ADD: Record average epoch loss
+        losses.append(np.mean(epoch_losses))
 
         # Adjust the learning rate.
         lr_scheduler.step()
@@ -384,6 +400,17 @@ def train_nerf(
                     cfg.data.image_size, file_prefix='nerf'
                 )
                 imageio.mimsave('images/part_3.gif', [np.uint8(im * 255) for im in test_images], loop=0)
+
+    # ADD: Plot loss after training
+    plt.figure(figsize=(10, 5))
+    plt.plot(losses)
+    plt.xlabel('Epoch')
+    plt.ylabel('Loss')
+    plt.title('NeRF Training Loss')
+    plt.yscale('log')
+    plt.savefig('images/nerf_loss.png')
+    plt.close()
+    print("Loss plot saved to images/nerf_loss.png")
 
 
 @hydra.main(config_path='./configs', config_name='sphere')

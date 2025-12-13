@@ -311,9 +311,141 @@ def pretrain_sdf(
         optimizer.step()
 
 
-def train_images(
+def train_points(
     cfg
 ):
+    # Create model
+    model, optimizer, lr_scheduler, start_epoch, checkpoint_path = create_model(cfg)
+
+    # Pretrain SDF
+    pretrain_sdf(cfg, model)
+
+    # Load pointcloud
+    point_cloud = np.load(cfg.data.point_cloud_path)
+    all_points = torch.Tensor(point_cloud["verts"][::2]).cuda().view(-1, 3)
+    all_points = all_points - torch.mean(all_points, dim=0).unsqueeze(0)
+    
+    point_images = render_points_with_save(
+        all_points.unsqueeze(0), create_surround_cameras(3.0, n_poses=20, up=(0.0, 1.0, 0.0), focal_length=2.0),
+        cfg.data.image_size, file_prefix='points'
+    )
+    imageio.mimsave('images/part_6_input.gif', [np.uint8(im * 255) for im in point_images], loop=0)
+
+    # ADD: Track losses
+    all_losses = []
+    all_point_losses = []
+    all_eikonal_losses = []
+
+    # Run the main training loop.
+    for epoch in range(0, cfg.training.num_epochs):
+        t_range = tqdm.tqdm(range(0, all_points.shape[0], cfg.training.batch_size))
+        
+        epoch_losses = []
+        epoch_point_losses = []
+        epoch_eikonal_losses = []
+
+        for idx in t_range:
+            # Select random points from pointcloud
+            points = select_random_points(all_points, cfg.training.batch_size)
+
+            # Get distances and enforce point cloud loss
+            distances, gradients = model.implicit_fn.get_distance_and_gradient(points)
+            
+            # TODO (Q6): Point cloud SDF loss - SDF should be 0 at surface points
+            loss = torch.mean(distances ** 2)
+            point_loss = loss.item()
+
+            # Sample random points in bounding box
+            eikonal_points = get_random_points(
+                cfg.training.batch_size, cfg.training.bounds, 'cuda'
+            )
+
+            # Get sdf gradients and enforce eikonal loss
+            eikonal_distances, eikonal_gradients = model.implicit_fn.get_distance_and_gradient(eikonal_points)
+            loss = loss + torch.exp(-1e2 * torch.abs(eikonal_distances)).mean() * cfg.training.inter_weight
+            
+            eik_loss = eikonal_loss(eikonal_gradients)
+            loss = loss + eik_loss * cfg.training.eikonal_weight
+
+            # Take the training step.
+            optimizer.zero_grad()
+            loss.backward()
+            optimizer.step()
+
+            # Track losses
+            epoch_losses.append(loss.item())
+            epoch_point_losses.append(point_loss)
+            epoch_eikonal_losses.append(eik_loss.item())
+
+            t_range.set_description(f'Epoch: {epoch:04d}, Loss: {point_loss:.06f}')
+            t_range.refresh()
+
+        # Record epoch averages
+        all_losses.append(np.mean(epoch_losses))
+        all_point_losses.append(np.mean(epoch_point_losses))
+        all_eikonal_losses.append(np.mean(epoch_eikonal_losses))
+
+        # Checkpoint.
+        if (
+            epoch % cfg.training.checkpoint_interval == 0
+            and len(cfg.training.checkpoint_path) > 0
+            and epoch > 0
+        ):
+            print(f"Storing checkpoint {checkpoint_path}.")
+
+            data_to_store = {
+                "model": model.state_dict(),
+                "optimizer": optimizer.state_dict(),
+                "epoch": epoch,
+            }
+
+            torch.save(data_to_store, checkpoint_path)
+
+        # Render
+        if (
+            epoch % cfg.training.render_interval == 0
+            and epoch > 0
+        ):
+            try:
+                test_images = render_geometry(
+                    model, create_surround_cameras(3.0, n_poses=20, up=(0.0, 1.0, 0.0), focal_length=2.0),
+                    cfg.data.image_size, file_prefix='eikonal', thresh=0.002,
+                )
+                imageio.mimsave('images/part_6.gif', [np.uint8(im * 255) for im in test_images], loop=0)
+            except Exception as e:
+                print("Empty mesh")
+                pass
+
+    # ADD: Plot losses after training
+    fig, axes = plt.subplots(1, 3, figsize=(15, 4))
+    
+    # Total loss
+    axes[0].plot(all_losses)
+    axes[0].set_xlabel('Epoch')
+    axes[0].set_ylabel('Loss')
+    axes[0].set_title('Total Loss')
+    axes[0].set_yscale('log')
+    
+    # Point cloud loss (SDF = 0)
+    axes[1].plot(all_point_losses)
+    axes[1].set_xlabel('Epoch')
+    axes[1].set_ylabel('Loss')
+    axes[1].set_title('Point Cloud Loss (SDF=0)')
+    axes[1].set_yscale('log')
+    
+    # Eikonal loss (|∇SDF| = 1)
+    axes[2].plot(all_eikonal_losses)
+    axes[2].set_xlabel('Epoch')
+    axes[2].set_ylabel('Loss')
+    axes[2].set_title('Eikonal Loss (|∇|=1)')
+    axes[2].set_yscale('log')
+    
+    plt.tight_layout()
+    plt.savefig('images/part_6_losses.png')
+    plt.close()
+    print("Loss plot saved to images/part_6_losses.png")
+
+def train_images(cfg):
     # Create model
     model, optimizer, lr_scheduler, start_epoch, checkpoint_path = create_model(cfg)
 
@@ -328,15 +460,21 @@ def train_images(
         batch_size=1,
         shuffle=True,
         num_workers=0,
-        collate_fn=lambda batch: batch,
+        collate_fn=trivial_collate,
     )
 
-    # Pretrain SDF
-    pretrain_sdf(cfg, model)
+    # Track losses
+    all_losses = []
+    all_rgb_losses = []
+    all_eikonal_losses = []
 
     # Run the main training loop.
     for epoch in range(start_epoch, cfg.training.num_epochs):
         t_range = tqdm.tqdm(enumerate(train_dataloader))
+        
+        epoch_losses = []
+        epoch_rgb_losses = []
+        epoch_eikonal_losses = []
 
         for iteration, batch in t_range:
             image, camera, camera_idx = batch[0].values()
@@ -347,6 +485,7 @@ def train_images(
             xy_grid = get_random_pixels_from_image(
                 cfg.training.batch_size, cfg.data.image_size, camera
             )
+            xy_grid = xy_grid.cuda()
             ray_bundle = get_rays_from_pixels(
                 xy_grid, cfg.data.image_size, camera
             )
@@ -355,27 +494,39 @@ def train_images(
             # Run model forward
             out = model(ray_bundle)
 
-            # Color loss
-            loss = torch.mean(torch.square(rgb_gt - out['color']))
-            image_loss = loss
+            # RGB loss
+            rgb_loss = torch.nn.functional.mse_loss(out['color'], rgb_gt)
+            loss = rgb_loss
 
-            # Sample random points in bounding box
-            eikonal_points = get_random_points(
-                cfg.training.batch_size, cfg.training.bounds, 'cuda'
-            )
-
-            # Get sdf gradients and enforce eikonal loss
-            eikonal_distances, eikonal_gradients = model.implicit_fn.get_distance_and_gradient(eikonal_points)
-            loss += torch.exp(-1e2 * torch.abs(eikonal_distances)).mean() * cfg.training.inter_weight
-            loss += eikonal_loss(eikonal_gradients) * cfg.training.eikonal_weight # TODO (2): Implement eikonal loss
+            # Eikonal loss on sample points
+            if hasattr(cfg.training, 'eikonal_weight') and cfg.training.eikonal_weight > 0:
+                # Sample random points for eikonal regularization
+                eikonal_points = get_random_points(
+                    cfg.training.batch_size, cfg.training.bounds, 'cuda'
+                )
+                _, eikonal_gradients = model.implicit_fn.get_distance_and_gradient(eikonal_points)
+                eik_loss = eikonal_loss(eikonal_gradients)
+                loss = loss + eik_loss * cfg.training.eikonal_weight
+            else:
+                eik_loss = torch.tensor(0.0)
 
             # Take the training step.
             optimizer.zero_grad()
             loss.backward()
             optimizer.step()
 
-            t_range.set_description(f'Epoch: {epoch:04d}, Loss: {image_loss:.06f}')
+            # Track losses
+            epoch_losses.append(loss.item())
+            epoch_rgb_losses.append(rgb_loss.item())
+            epoch_eikonal_losses.append(eik_loss.item())
+
+            t_range.set_description(f'Epoch: {epoch:04d}, Loss: {loss:.06f}')
             t_range.refresh()
+
+        # Record epoch averages
+        all_losses.append(np.mean(epoch_losses))
+        all_rgb_losses.append(np.mean(epoch_rgb_losses))
+        all_eikonal_losses.append(np.mean(epoch_eikonal_losses))
 
         # Adjust the learning rate.
         lr_scheduler.step()
@@ -401,22 +552,53 @@ def train_images(
             epoch % cfg.training.render_interval == 0
             and epoch > 0
         ):
-            test_images = render_images(
-                model, create_surround_cameras(4.0, n_poses=20, up=(0.0, 0.0, 1.0), focal_length=2.0),
-                cfg.data.image_size, file_prefix='volsdf'
-            )
-            imageio.mimsave('images/part_7.gif', [np.uint8(im * 255) for im in test_images], loop=0)
+            with torch.no_grad():
+                # Render geometry
+                try:
+                    test_images = render_geometry(
+                        model, create_surround_cameras(4.0, n_poses=20, up=(0.0, 0.0, 1.0), focal_length=2.0),
+                        cfg.data.image_size, file_prefix='volsdf_geom'
+                    )
+                    imageio.mimsave('images/part_7_geometry.gif', [np.uint8(im * 255) for im in test_images], loop=0)
+                except Exception as e:
+                    print(f"Geometry render failed: {e}")
 
-            try:
-                test_images = render_geometry(
-                    model, create_surround_cameras(4.0, n_poses=20, up=(0.0, 0.0, 1.0), focal_length=2.0),
-                    cfg.data.image_size, file_prefix='volsdf_geometry'
-                )
-                imageio.mimsave('images/part_7_geometry.gif', [np.uint8(im * 255) for im in test_images], loop=0)
-            except Exception as e:
-                print("Empty mesh")
-                pass
-                
+                # Render color
+                try:
+                    test_images = render_images(
+                        model, create_surround_cameras(4.0, n_poses=20, up=(0.0, 0.0, 1.0), focal_length=2.0),
+                        cfg.data.image_size, file_prefix='volsdf'
+                    )
+                    imageio.mimsave('images/part_7.gif', [np.uint8(im * 255) for im in test_images], loop=0)
+                except Exception as e:
+                    print(f"Color render failed: {e}")
+
+    # Plot losses after training
+    fig, axes = plt.subplots(1, 3, figsize=(15, 4))
+    
+    axes[0].plot(all_losses)
+    axes[0].set_xlabel('Epoch')
+    axes[0].set_ylabel('Loss')
+    axes[0].set_title('Total Loss')
+    axes[0].set_yscale('log')
+    
+    axes[1].plot(all_rgb_losses)
+    axes[1].set_xlabel('Epoch')
+    axes[1].set_ylabel('Loss')
+    axes[1].set_title('RGB Loss')
+    axes[1].set_yscale('log')
+    
+    axes[2].plot(all_eikonal_losses)
+    axes[2].set_xlabel('Epoch')
+    axes[2].set_ylabel('Loss')
+    axes[2].set_title('Eikonal Loss')
+    axes[2].set_yscale('log')
+    
+    plt.tight_layout()
+    plt.savefig('images/part_7_losses.png')
+    plt.close()
+    print("Loss plot saved to images/part_7_losses.png")     
+    
 @hydra.main(config_path='configs', config_name='torus')
 def main(cfg: DictConfig):
     os.chdir(hydra.utils.get_original_cwd())

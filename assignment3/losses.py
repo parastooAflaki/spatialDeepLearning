@@ -2,8 +2,22 @@ import torch
 import torch.nn.functional as F
 
 def eikonal_loss(gradients):
-    # TODO (Q6): Implement eikonal loss
-    pass
+    """
+    Eikonal loss: (||∇f|| - 1)²
+    
+    Args:
+        gradients: [N, 3] - gradient vectors at N points
+        
+    Returns:
+        loss: scalar - mean squared deviation from unit norm
+    """
+    # Compute L2 norm of each gradient vector: [N]
+    gradient_norm = torch.norm(gradients, dim=-1)
+    
+    # Penalize deviation from 1
+    loss = torch.mean((gradient_norm - 1.0) ** 2)
+    
+    return loss
 
 def sphere_loss(signed_distance, points, radius=1.0):
     return torch.square(signed_distance[..., 0] - (torch.norm(points, dim=-1) - radius)).mean()

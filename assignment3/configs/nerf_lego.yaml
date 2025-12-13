@@ -5,7 +5,7 @@ type: train_nerf
 training:
   num_epochs: 250
   batch_size: 1024
-  lr: 0.0005
+  lr: 0.0001
 
   lr_scheduler_step_size: 50
   lr_scheduler_gamma: 0.8
@@ -27,7 +27,7 @@ renderer:
 
 sampler:
   type: stratified
-  n_pts_per_ray: 128
+  n_pts_per_ray: 256
 
   min_depth: 2.0
   max_depth: 6.0
